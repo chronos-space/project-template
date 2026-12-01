@@ -1,0 +1,207 @@
+# Chronos guardrails: main only changes through pull requests.
+#
+# GitHub can't enforce branch protection on private repos on the Free plan,
+# so this workflow enforces it right after the fact. When something lands on
+# main that isn't a merged pull request (a direct push or a force push), it:
+#   1. saves the pushed commits on a rescue/... branch,
+#   2. moves main back to where it was,
+#   3. opens an issue explaining what happened and how to turn the commits
+#      into a pull request.
+# Moving main back to an earlier commit (undoing something) is allowed, but
+# still reported in an issue.
+#
+# Settings, under Settings > Secrets and variables > Actions > Variables:
+#   MAIN_GUARD_MODE   revert (default) or report (open the issue, change nothing)
+#
+# Managed by chronos-space/.github (scripts/add-guardrails.sh). Edit it there.
+name: main-guard
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # move main back, create the rescue branch
+  issues: write # report what happened
+  pull-requests: read # find the pull request behind a push
+
+concurrency:
+  group: main-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: main only changes through pull requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check how this push reached main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+          ACTOR: ${{ github.actor }}
+          MODE: ${{ vars.MAIN_GUARD_MODE || 'revert' }}
+          SERVER: ${{ github.server_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            echo "This push created main. Nothing to check."
+            exit 0
+          fi
+
+          # The merged pull request whose merge commit is the new tip of main.
+          find_pr() {
+            local q="map(select(.merged_at != null and .merge_commit_sha == \"$AFTER\")) | .[0].number // empty" n
+            n=$(gh api "repos/$REPO/commits/$AFTER/pulls" --jq "$q" 2>/dev/null || true)
+            if [[ -z "$n" ]]; then
+              n=$(gh api "repos/$REPO/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30" --jq "$q" 2>/dev/null || true)
+            fi
+            printf '%s' "$n"
+          }
+
+          if [[ "$FORCED" != "true" ]]; then
+            # GitHub can take a moment to record the merge, so retry briefly.
+            for _ in 1 2 3 4 5 6; do
+              pr=$(find_pr)
+              if [[ -n "$pr" ]]; then
+                echo "main moved to ${AFTER:0:7} by merging pull request #$pr. All good."
+                exit 0
+              fi
+              sleep 5
+            done
+          fi
+
+          status=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq .status 2>/dev/null || echo unknown)
+          short=${AFTER:0:7}
+          compare_url="$SERVER/$REPO/compare/${BEFORE:0:12}...${AFTER:0:12}"
+          body="$RUNNER_TEMP/issue.md"
+          err="$RUNNER_TEMP/error.txt"
+          : >"$err"
+
+          if [[ "$status" == "behind" ]]; then
+            # main was moved back to an earlier commit: nothing new reached it.
+            {
+              echo "## \`main\` was moved back"
+              echo
+              echo "@$ACTOR moved \`main\` back from \`${BEFORE:0:7}\` to \`$short\`. No new commits reached \`main\`,"
+              echo "so the guard left it as is. If this wasn't intended, [compare the two]($SERVER/$REPO/compare/$short...${BEFORE:0:12})"
+              echo "and restore \`main\` through a pull request."
+              echo
+              echo "[Guard run]($RUN_URL)"
+            } >"$body"
+            gh issue create -R "$REPO" --title "main was moved back by @$ACTOR ($short)" --body-file "$body" ||
+              echo "::warning::Couldn't open an issue (are issues turned off for this repo?)"
+            cat "$body" >>"$GITHUB_STEP_SUMMARY"
+            echo "::warning::main was moved back from ${BEFORE:0:7} to $short by $ACTOR."
+            exit 0
+          fi
+
+          commits=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
+            --jq '.commits[-30:][] | "- `\(.sha[0:7])` \(.commit.message | split("\n")[0]) (\(.author.login // .commit.author.name))"' \
+            2>/dev/null || true)
+          [[ -n "$commits" ]] || commits="- See [the changes]($compare_url)."
+
+          rescue="rescue/main-$(date -u +%Y%m%d-%H%M%S)-$short"
+          if [[ "$MODE" == "report" ]]; then
+            outcome="report"
+          elif ! gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$rescue" -f sha="$AFTER" >/dev/null 2>"$err"; then
+            outcome="rescue-failed"
+          elif [[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" != "$AFTER" ]]; then
+            outcome="moved"
+          elif gh api -X PATCH "repos/$REPO/git/refs/heads/main" -f sha="$BEFORE" -F force=true >/dev/null 2>"$err"; then
+            outcome="reverted"
+          else
+            outcome="reset-failed"
+          fi
+          echo "Outcome: $outcome"
+
+          if [[ "$FORCED" == "true" ]]; then
+            what="force-pushed to \`main\`"
+          else
+            what="pushed straight to \`main\`"
+          fi
+          fix_by_hand() {
+            echo '```bash'
+            echo 'git fetch origin'
+            if [[ "$outcome" == "rescue-failed" ]]; then
+              echo "git push origin $AFTER:refs/heads/$rescue"
+            fi
+            echo "git push --force-with-lease=main:$AFTER origin $BEFORE:main"
+            echo '```'
+            echo "Then [open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1)."
+          }
+
+          {
+            if [[ "$outcome" == "reverted" ]]; then
+              echo "## A direct push to \`main\` was undone"
+            else
+              echo "## A direct push to \`main\` needs attention"
+            fi
+            echo
+            echo "@$ACTOR $what without a pull request. In this organization, \`main\` only changes through reviewed pull requests."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Pushed | \`$short\` ([see changes]($compare_url)) |"
+            echo "| \`main\` before the push | \`${BEFORE:0:7}\` |"
+            echo "| Guard run | [view log]($RUN_URL) |"
+            echo
+            echo "### Commits in the push"
+            echo "$commits"
+            echo
+            case $outcome in
+              reverted)
+                echo "### What the guard did"
+                echo "- Saved the commits on the branch \`$rescue\`."
+                echo "- Moved \`main\` back to \`${BEFORE:0:7}\`."
+                echo
+                echo "### What to do now"
+                echo "1. [Open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) and get it reviewed."
+                echo "2. Put your local \`main\` back in sync:"
+                echo '   ```bash'
+                echo '   git fetch origin'
+                echo '   git switch main'
+                echo '   git reset --hard origin/main'
+                echo '   ```'
+                echo "3. Next time, start each change on its own branch: \`git switch -c my-change\`."
+                ;;
+              report)
+                echo "This repo's guard is set to report only (\`MAIN_GUARD_MODE=report\`), so nothing was changed."
+                echo "If these commits shouldn't be on \`main\`, undo them through a pull request."
+                ;;
+              moved)
+                echo "\`main\` changed again before the guard could act, so it left \`main\` alone."
+                echo "The pushed commits are saved on \`$rescue\`. Please review \`main\` by hand."
+                ;;
+              rescue-failed | reset-failed)
+                echo "The guard couldn't finish undoing the push, so \`main\` still has these commits."
+                echo "This usually happens when the push changes files in \`.github/workflows\`, which"
+                echo "the guard's token isn't allowed to touch. An owner can undo it by hand:"
+                echo
+                fix_by_hand
+                echo
+                echo "<details><summary>Error</summary>"
+                echo
+                echo '```'
+                cat "$err"
+                echo '```'
+                echo "</details>"
+                ;;
+            esac
+          } >"$body"
+
+          if [[ "$outcome" == "reverted" ]]; then
+            title="Direct push to main was undone ($short)"
+          else
+            title="Direct push to main by @$ACTOR needs attention ($short)"
+          fi
+          gh issue create -R "$REPO" --title "$title" --body-file "$body" ||
+            echo "::warning::Couldn't open an issue (are issues turned off for this repo?)"
+          cat "$body" >>"$GITHUB_STEP_SUMMARY"
+          echo "::error::$ACTOR pushed to main without a pull request ($outcome)."
+          exit 1
