@@ -3,12 +3,16 @@
 # GitHub can't enforce branch protection on private repos on the Free plan,
 # so this workflow enforces it right after the fact. When something lands on
 # main that isn't a merged pull request (a direct push or a force push), it:
-#   1. saves the pushed commits on a rescue/... branch,
-#   2. moves main back to where it was,
+#   1. saves everything on main since then on a rescue/... branch,
+#   2. moves main back to where it was before that push,
 #   3. opens an issue explaining what happened and how to turn the commits
 #      into a pull request.
 # Moving main back to an earlier commit (undoing something) is allowed, but
 # still reported in an issue.
+#
+# Several pushes in quick succession are handled: each run only moves main if
+# it still points where the run last saw it (an atomic compare-and-swap), and
+# runs are never cancelled or skipped.
 #
 # Settings, under Settings > Secrets and variables > Actions > Variables:
 #   MAIN_GUARD_MODE   revert (default) or report (open the issue, change nothing)
@@ -25,15 +29,11 @@ permissions:
   issues: write # report what happened
   pull-requests: read # find the pull request behind a push
 
-concurrency:
-  group: main-guard
-  cancel-in-progress: false
-
 jobs:
   guard:
     name: main only changes through pull requests
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Check how this push reached main
         env:
@@ -48,93 +48,149 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          err="$RUNNER_TEMP/error.txt"
+          body="$RUNNER_TEMP/issue.md"
+          : >"$err"
 
           if [[ "$BEFORE" =~ ^0+$ ]]; then
             echo "This push created main. Nothing to check."
             exit 0
           fi
 
-          # The merged pull request whose merge commit is the new tip of main.
+          open_issue() { # title; body comes from $body
+            cat "$body" >>"$GITHUB_STEP_SUMMARY"
+            gh issue create -R "$REPO" --title "$1" --body-file "$body" ||
+              echo "::warning::Couldn't open an issue (are issues turned off for this repo?)"
+          }
+
+          # Prints the number of the pull request merged into main whose merge
+          # commit is $AFTER. Returns 1 if there is none, 2 if GitHub couldn't
+          # be asked.
           find_pr() {
-            local q="map(select(.merged_at != null and .merge_commit_sha == \"$AFTER\")) | .[0].number // empty" n
-            n=$(gh api "repos/$REPO/commits/$AFTER/pulls" --jq "$q" 2>/dev/null || true)
-            if [[ -z "$n" ]]; then
-              n=$(gh api "repos/$REPO/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30" --jq "$q" 2>/dev/null || true)
+            local q n reached=0
+            q="map(select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"$AFTER\")) | .[0].number // empty"
+            if n=$(gh api "repos/$REPO/commits/$AFTER/pulls" --jq "$q" 2>>"$err"); then
+              reached=1
+              if [[ -n "$n" ]]; then printf '%s' "$n"; return 0; fi
             fi
-            printf '%s' "$n"
+            if n=$(gh api "repos/$REPO/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30" --jq "$q" 2>>"$err"); then
+              reached=1
+              if [[ -n "$n" ]]; then printf '%s' "$n"; return 0; fi
+            fi
+            [[ $reached == 1 ]] && return 1
+            return 2
           }
 
           if [[ "$FORCED" != "true" ]]; then
-            # GitHub can take a moment to record the merge, so retry briefly.
+            # GitHub can take a moment to record a merge, so retry briefly.
+            reached=0
             for _ in 1 2 3 4 5 6; do
-              pr=$(find_pr)
-              if [[ -n "$pr" ]]; then
+              rc=0
+              pr=$(find_pr) || rc=$?
+              if [[ $rc == 0 ]]; then
                 echo "main moved to ${AFTER:0:7} by merging pull request #$pr. All good."
                 exit 0
               fi
+              [[ $rc == 1 ]] && reached=1
               sleep 5
             done
+            if [[ $reached == 0 ]]; then
+              echo "::error::Couldn't reach the GitHub API to check this push, so the guard changed nothing. Re-run this job."
+              cat "$err"
+              exit 1
+            fi
           fi
 
-          status=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq .status 2>/dev/null || echo unknown)
-          short=${AFTER:0:7}
-          compare_url="$SERVER/$REPO/compare/${BEFORE:0:12}...${AFTER:0:12}"
-          body="$RUNNER_TEMP/issue.md"
-          err="$RUNNER_TEMP/error.txt"
-          : >"$err"
+          # Status of $2 compared to $1: ahead, behind, identical or diverged.
+          compare_status() { gh api "repos/$REPO/compare/$1...$2" --jq .status 2>>"$err"; }
+
+          status=$(compare_status "$BEFORE" "$AFTER") || {
+            echo "::error::Couldn't compare the commits, so the guard changed nothing. Re-run this job."
+            cat "$err"
+            exit 1
+          }
 
           if [[ "$status" == "behind" ]]; then
             # main was moved back to an earlier commit: nothing new reached it.
             {
               echo "## \`main\` was moved back"
               echo
-              echo "@$ACTOR moved \`main\` back from \`${BEFORE:0:7}\` to \`$short\`. No new commits reached \`main\`,"
-              echo "so the guard left it as is. If this wasn't intended, [compare the two]($SERVER/$REPO/compare/$short...${BEFORE:0:12})"
+              echo "@$ACTOR moved \`main\` back from \`${BEFORE:0:7}\` to \`${AFTER:0:7}\`. No new commits reached \`main\`,"
+              echo "so the guard left it as is. If this wasn't intended, [compare the two]($SERVER/$REPO/compare/${AFTER:0:12}...${BEFORE:0:12})"
               echo "and restore \`main\` through a pull request."
               echo
               echo "[Guard run]($RUN_URL)"
             } >"$body"
-            gh issue create -R "$REPO" --title "main was moved back by @$ACTOR ($short)" --body-file "$body" ||
-              echo "::warning::Couldn't open an issue (are issues turned off for this repo?)"
-            cat "$body" >>"$GITHUB_STEP_SUMMARY"
-            echo "::warning::main was moved back from ${BEFORE:0:7} to $short by $ACTOR."
+            open_issue "main was moved back by @$ACTOR (${AFTER:0:7})"
+            echo "::warning::main was moved back from ${BEFORE:0:7} to ${AFTER:0:7} by $ACTOR."
             exit 0
           fi
 
-          commits=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
-            --jq '.commits[-30:][] | "- `\(.sha[0:7])` \(.commit.message | split("\n")[0]) (\(.author.login // .commit.author.name))"' \
-            2>/dev/null || true)
-          [[ -n "$commits" ]] || commits="- See [the changes]($compare_url)."
+          # Undo the push. main may have moved on since (more pushes, or a
+          # merge on top of this push), so work from main's current tip, and
+          # only move main if it hasn't changed in the meantime.
+          repo_id=$(gh api "repos/$REPO" --jq .node_id)
+          main_tip() { gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha 2>>"$err"; }
+          set_main() { # expected-current new
+            gh api graphql 2>>"$err" >/dev/null \
+              -f query='mutation($repo: ID!, $before: GitObjectID!, $after: GitObjectID!) {
+                updateRefs(input: {repositoryId: $repo, refUpdates: [{name: "refs/heads/main", beforeOid: $before, afterOid: $after, force: true}]}) { clientMutationId } }' \
+              -f repo="$repo_id" -f before="$1" -f after="$2"
+          }
 
-          rescue="rescue/main-$(date -u +%Y%m%d-%H%M%S)-$short"
+          tip=$AFTER
+          rescue=
+          outcome="gave-up"
           if [[ "$MODE" == "report" ]]; then
             outcome="report"
-          elif ! gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$rescue" -f sha="$AFTER" >/dev/null 2>"$err"; then
-            outcome="rescue-failed"
-          elif [[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" != "$AFTER" ]]; then
-            outcome="moved"
-          elif gh api -X PATCH "repos/$REPO/git/refs/heads/main" -f sha="$BEFORE" -F force=true >/dev/null 2>"$err"; then
-            outcome="reverted"
           else
-            outcome="reset-failed"
+            for _ in 1 2 3 4 5; do
+              tip=$(main_tip) || { outcome="api-error"; break; }
+              if [[ "$tip" != "$AFTER" ]]; then
+                st=$(compare_status "$AFTER" "$tip") || { outcome="api-error"; break; }
+                if [[ "$st" != "ahead" ]]; then
+                  outcome="already-undone" # the push is no longer on main
+                  break
+                fi
+              fi
+              rescue="rescue/main-$(date -u +%Y%m%d-%H%M%S)-${tip:0:7}"
+              if ! gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$rescue" -f sha="$tip" >/dev/null 2>>"$err"; then
+                # Another guard run may have just saved the same commits.
+                saved=$(gh api "repos/$REPO/git/ref/heads/$rescue" --jq .object.sha 2>/dev/null || true)
+                if [[ "$saved" != "$tip" ]]; then
+                  outcome="rescue-failed"
+                  break
+                fi
+              fi
+              if set_main "$tip" "$BEFORE"; then
+                outcome="reverted"
+                break
+              fi
+              # Retry only if main moved under us; otherwise it's a real error.
+              now=$(main_tip) || { outcome="api-error"; break; }
+              if [[ "$now" == "$tip" ]]; then
+                outcome="reset-failed"
+                break
+              fi
+            done
           fi
-          echo "Outcome: $outcome"
+          echo "Outcome: $outcome (main was at ${tip:0:7})"
 
+          if [[ "$outcome" == "already-undone" ]]; then
+            echo "This push is no longer on main (another guard run, or an owner, already undid it)."
+            exit 0
+          fi
+
+          compare_url="$SERVER/$REPO/compare/${BEFORE:0:12}...${tip:0:12}"
+          # Commit subjects go in a code block so they can't add markdown or @mentions.
+          commits=$(gh api "repos/$REPO/compare/$BEFORE...$tip" \
+            --jq '.commits[-30:][] | "\(.sha[0:7])  \(.commit.message | split("\n")[0] | gsub("`"; ""))  (\(.author.login // .commit.author.name | gsub("`"; "")))"' \
+            2>>"$err" || true)
           if [[ "$FORCED" == "true" ]]; then
             what="force-pushed to \`main\`"
           else
             what="pushed straight to \`main\`"
           fi
-          fix_by_hand() {
-            echo '```bash'
-            echo 'git fetch origin'
-            if [[ "$outcome" == "rescue-failed" ]]; then
-              echo "git push origin $AFTER:refs/heads/$rescue"
-            fi
-            echo "git push --force-with-lease=main:$AFTER origin $BEFORE:main"
-            echo '```'
-            echo "Then [open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1)."
-          }
 
           {
             if [[ "$outcome" == "reverted" ]]; then
@@ -147,18 +203,23 @@ jobs:
             echo
             echo "| | |"
             echo "|---|---|"
-            echo "| Pushed | \`$short\` ([see changes]($compare_url)) |"
+            echo "| Pushed | \`${AFTER:0:7}\` ([see changes]($compare_url)) |"
             echo "| \`main\` before the push | \`${BEFORE:0:7}\` |"
             echo "| Guard run | [view log]($RUN_URL) |"
             echo
-            echo "### Commits in the push"
-            echo "$commits"
+            echo "### Commits on \`main\` since \`${BEFORE:0:7}\`"
+            echo '```'
+            if [[ -n "$commits" ]]; then echo "$commits"; else echo "(see the changes link above)"; fi
+            echo '```'
             echo
             case $outcome in
               reverted)
                 echo "### What the guard did"
                 echo "- Saved the commits on the branch \`$rescue\`."
                 echo "- Moved \`main\` back to \`${BEFORE:0:7}\`."
+                if [[ "$tip" != "$AFTER" ]]; then
+                  echo "- More commits had landed on top of this push by then. They're saved on the same branch."
+                fi
                 echo
                 echo "### What to do now"
                 echo "1. [Open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) and get it reviewed."
@@ -174,16 +235,20 @@ jobs:
                 echo "This repo's guard is set to report only (\`MAIN_GUARD_MODE=report\`), so nothing was changed."
                 echo "If these commits shouldn't be on \`main\`, undo them through a pull request."
                 ;;
-              moved)
-                echo "\`main\` changed again before the guard could act, so it left \`main\` alone."
-                echo "The pushed commits are saved on \`$rescue\`. Please review \`main\` by hand."
-                ;;
-              rescue-failed | reset-failed)
-                echo "The guard couldn't finish undoing the push, so \`main\` still has these commits."
+              *)
+                echo "The guard couldn't undo the push (\`$outcome\`), so \`main\` still has these commits."
                 echo "This usually happens when the push changes files in \`.github/workflows\`, which"
-                echo "the guard's token isn't allowed to touch. An owner can undo it by hand:"
+                echo "the guard's token isn't allowed to touch, or when \`main\` kept moving. An owner can undo it by hand:"
                 echo
-                fix_by_hand
+                echo '```bash'
+                echo 'git fetch origin'
+                if [[ -z "$rescue" || "$outcome" == "rescue-failed" ]]; then
+                  echo "git push origin $tip:refs/heads/rescue/main-${tip:0:7}"
+                  rescue="rescue/main-${tip:0:7}"
+                fi
+                echo "git push --force-with-lease=main:$tip origin $BEFORE:main"
+                echo '```'
+                echo "Then [open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1)."
                 echo
                 echo "<details><summary>Error</summary>"
                 echo
@@ -196,12 +261,9 @@ jobs:
           } >"$body"
 
           if [[ "$outcome" == "reverted" ]]; then
-            title="Direct push to main was undone ($short)"
+            open_issue "Direct push to main was undone (${AFTER:0:7})"
           else
-            title="Direct push to main by @$ACTOR needs attention ($short)"
+            open_issue "Direct push to main by @$ACTOR needs attention (${AFTER:0:7})"
           fi
-          gh issue create -R "$REPO" --title "$title" --body-file "$body" ||
-            echo "::warning::Couldn't open an issue (are issues turned off for this repo?)"
-          cat "$body" >>"$GITHUB_STEP_SUMMARY"
           echo "::error::$ACTOR pushed to main without a pull request ($outcome)."
           exit 1
