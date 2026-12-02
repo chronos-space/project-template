@@ -1,7 +1,7 @@
 # Chronos guardrails: show on each pull request whether it may be merged.
 #
-# A pull request into main needs an approver to approve its latest commit,
-# unless an approver merges it. GitHub can't enforce that on private repos on
+# A pull request into main needs a reviewer to approve its latest commit,
+# unless one of them merges it. Reviewers here are the repo's admins (see below). GitHub can't enforce that on private repos on
 # the Free plan, so main-guard undoes merges that don't meet it. This workflow
 # puts an "approval" status on the pull request so everyone can see where it
 # stands before merging: yellow while it waits, green once it's approved.
@@ -9,6 +9,7 @@
 # Approvers are the people with admin rights on the repo (org owners always
 # have them), unless the repo lists them in the MAIN_GUARD_APPROVERS variable
 # (Settings > Secrets and variables > Actions > Variables), e.g. "alice, bob".
+# The status never names them: it just asks for another reviewer.
 #
 # Managed by chronos-space/.github (scripts/add-guardrails.sh). Edit it there.
 name: pr-approval
@@ -40,7 +41,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
           APPROVERS: ${{ vars.MAIN_GUARD_APPROVERS }}
           DOCS: https://github.com/chronos-space/.github/blob/main/guardrails/README.md#approvals
         run: |
@@ -70,21 +70,6 @@ jobs:
             if [[ "$out" == *"HTTP 404"* ]]; then return 1; fi # deleted account
             printf '%s\n' "$out" >>"$err"
             return 2
-          }
-
-          # Who can approve, for messages.
-          approver_names() {
-            local a names="" list=()
-            if [[ -n "${APPROVERS// /}" ]]; then
-              IFS=', ' read -ra list <<<"$APPROVERS"
-              for a in "${list[@]}"; do
-                if [[ -n "$a" ]]; then names+="${names:+, }@${a#@}"; fi
-              done
-            else
-              names=$(gh api "repos/$REPO/collaborators?permission=admin&per_page=100" \
-                --jq '[.[] | select(.type == "User") | "@" + .login] | join(", ")' 2>/dev/null || true)
-            fi
-            printf '%s' "${names:-a repo admin}"
           }
 
           # Is pull request $1 approved? Prints how. 0 yes, 1 no, 2 couldn't check.
@@ -123,18 +108,13 @@ jobs:
           how=$(pr_approval "$PR") || arc=$?
           case $arc in
             0)
+              echo "Approved: $how."
               state=success
-              desc="Approved ($how). It can be merged."
+              desc="Approved. Ready to merge."
               ;;
             1)
               state=pending
-              rc=0
-              is_approver "$AUTHOR" || rc=$?
-              if [[ $rc == 0 ]]; then
-                desc="Opened by approver @$AUTHOR, who can merge it. Anyone else merging needs an approval first."
-              else
-                desc="Needs an approval from $(approver_names). Merging before that gets undone."
-              fi
+              desc="Needs approval from another reviewer to ensure code quality and security."
               ;;
             *)
               echo "::error::Couldn't read the reviews."

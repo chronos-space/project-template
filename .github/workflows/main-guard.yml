@@ -11,6 +11,10 @@
 # Moving main back to an earlier commit (undoing something) is allowed, but
 # still reported in an issue.
 #
+# On public repos GitHub enforces all of this itself (the "Protect main"
+# ruleset, with CODEOWNERS listing the repo's admins), so the guard steps aside
+# there.
+#
 # A pull request counts as approved when an approver approved its latest
 # commit, or when an approver merged it. Approvers are the people with admin
 # rights on the repo (org owners always have them), unless the repo lists
@@ -51,6 +55,7 @@ jobs:
           AFTER: ${{ github.event.after }}
           FORCED: ${{ github.event.forced }}
           ACTOR: ${{ github.actor }}
+          PRIVATE: ${{ github.event.repository.private }}
           MODE: ${{ vars.MAIN_GUARD_MODE || 'revert' }}
           APPROVERS: ${{ vars.MAIN_GUARD_APPROVERS }}
           SERVER: ${{ github.server_url }}
@@ -64,6 +69,18 @@ jobs:
           if [[ "$BEFORE" =~ ^0+$ ]]; then
             echo "This push created main. Nothing to check."
             exit 0
+          fi
+
+          # On public repos, GitHub's own "Protect main" ruleset blocks direct
+          # pushes and unapproved merges before they happen (and would block
+          # the guard's undo too), so the guard steps aside there.
+          if [[ "$PRIVATE" == "false" ]]; then
+            if n=$(gh api "repos/$REPO/rules/branches/main" --jq '[.[] | select(.type == "pull_request")] | length' 2>>"$err") &&
+              [[ "$n" -gt 0 ]]; then
+              echo "GitHub's own ruleset protects main in this public repo, so the guard has nothing to do."
+              exit 0
+            fi
+            echo "::warning::This repo is public but main has no ruleset. Ask an owner to run scripts/protect-main.sh."
           fi
 
           open_issue() { # title; body comes from $body
@@ -112,21 +129,6 @@ jobs:
             if [[ "$out" == *"HTTP 404"* ]]; then return 1; fi # deleted account
             printf '%s\n' "$out" >>"$err"
             return 2
-          }
-
-          # Who can approve, for messages.
-          approver_names() {
-            local a names="" list=()
-            if [[ -n "${APPROVERS// /}" ]]; then
-              IFS=', ' read -ra list <<<"$APPROVERS"
-              for a in "${list[@]}"; do
-                if [[ -n "$a" ]]; then names+="${names:+, }@${a#@}"; fi
-              done
-            else
-              names=$(gh api "repos/$REPO/collaborators?permission=admin&per_page=100" \
-                --jq '[.[] | select(.type == "User") | "@" + .login] | join(", ")' 2>/dev/null || true)
-            fi
-            printf '%s' "${names:-a repo admin}"
           }
 
           # Is pull request $1 approved? Prints how. 0 yes, 1 no, 2 couldn't check.
@@ -284,7 +286,7 @@ jobs:
             heading_open="Pull request #$unapproved was merged without an approval and needs attention"
             title_undone="Pull request #$unapproved was merged without approval and was undone (${AFTER:0:7})"
             title_open="Pull request #$unapproved was merged without approval by @$ACTOR (${AFTER:0:7})"
-            intro="@$ACTOR merged #$unapproved into \`main\` without an approval. In this organization, a pull request into \`main\` needs an approver ($(approver_names)) to approve its latest commit, or an approver to merge it."
+            intro="@$ACTOR merged #$unapproved into \`main\` without an approval. In this organization, every pull request into \`main\` needs approval from another reviewer, to ensure code quality and security."
             label="Merged"
           else
             heading_undone="A direct push to \`main\` was undone"
@@ -332,7 +334,7 @@ jobs:
                 echo "### What to do now"
                 if [[ -n "$unapproved" ]]; then
                   echo "1. [Open a new pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) (a merged pull request can't be reopened)"
-                  echo "   and wait for an approver to approve it before merging."
+                  echo "   and wait for another reviewer to approve it before merging."
                 else
                   echo "1. [Open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) and get it approved."
                 fi
