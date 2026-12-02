@@ -1,0 +1,155 @@
+# Chronos guardrails: show on each pull request whether it may be merged.
+#
+# A pull request into main needs an approver to approve its latest commit,
+# unless an approver merges it. GitHub can't enforce that on private repos on
+# the Free plan, so main-guard undoes merges that don't meet it. This workflow
+# puts an "approval" status on the pull request so everyone can see where it
+# stands before merging: yellow while it waits, green once it's approved.
+#
+# Approvers are the people with admin rights on the repo (org owners always
+# have them), unless the repo lists them in the MAIN_GUARD_APPROVERS variable
+# (Settings > Secrets and variables > Actions > Variables), e.g. "alice, bob".
+#
+# Managed by chronos-space/.github (scripts/add-guardrails.sh). Edit it there.
+name: pr-approval
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  statuses: write # set the approval status
+  pull-requests: read # read the reviews
+
+concurrency:
+  group: pr-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  status:
+    name: update the approval status
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the reviews and set the status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          APPROVERS: ${{ vars.MAIN_GUARD_APPROVERS }}
+          DOCS: https://github.com/chronos-space/.github/blob/main/guardrails/README.md#approvals
+        run: |
+          set -euo pipefail
+          err="$RUNNER_TEMP/error.txt"
+          : >"$err"
+
+          # --- approval helpers (same in main-guard.yml and pr-approval.yml) ---
+          # Approvers: the people in MAIN_GUARD_APPROVERS, or else everyone
+          # with admin rights on this repo (org owners always have them).
+          is_approver() { # login: 0 yes, 1 no, 2 couldn't check
+            local who a out list=()
+            who=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            [[ -n "$who" ]] || return 1
+            if [[ -n "${APPROVERS// /}" ]]; then
+              IFS=', ' read -ra list <<<"$APPROVERS"
+              for a in "${list[@]}"; do
+                a=$(printf '%s' "${a#@}" | tr '[:upper:]' '[:lower:]')
+                if [[ -n "$a" && "$a" == "$who" ]]; then return 0; fi
+              done
+              return 1
+            fi
+            if out=$(gh api "repos/$REPO/collaborators/$1/permission" --jq .permission 2>&1); then
+              if [[ "$out" == "admin" ]]; then return 0; fi
+              return 1
+            fi
+            if [[ "$out" == *"HTTP 404"* ]]; then return 1; fi # deleted account
+            printf '%s\n' "$out" >>"$err"
+            return 2
+          }
+
+          # Who can approve, for messages.
+          approver_names() {
+            local a names="" list=()
+            if [[ -n "${APPROVERS// /}" ]]; then
+              IFS=', ' read -ra list <<<"$APPROVERS"
+              for a in "${list[@]}"; do
+                if [[ -n "$a" ]]; then names+="${names:+, }@${a#@}"; fi
+              done
+            else
+              names=$(gh api "repos/$REPO/collaborators?permission=admin&per_page=100" \
+                --jq '[.[] | select(.type == "User") | "@" + .login] | join(", ")' 2>/dev/null || true)
+            fi
+            printf '%s' "${names:-a repo admin}"
+          }
+
+          # Is pull request $1 approved? Prints how. 0 yes, 1 no, 2 couldn't check.
+          # Approved means an approver merged it, or an approver's latest
+          # review approves the pull request's latest commit.
+          pr_approval() {
+            local info head_sha merger login state commit rc reviews
+            local -A last=()
+            info=$(gh api "repos/$REPO/pulls/$1" --jq '[.head.sha, (.merged_by.login // "")] | @tsv' 2>>"$err") || return 2
+            IFS=$'\t' read -r head_sha merger <<<"$info"
+            if [[ -n "$merger" ]]; then
+              rc=0
+              is_approver "$merger" || rc=$?
+              if [[ $rc == 2 ]]; then return 2; fi
+              if [[ $rc == 0 ]]; then printf 'merged by approver @%s' "$merger"; return 0; fi
+            fi
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$1/reviews?per_page=100" \
+              --jq '.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED") | [(.user.login // ""), .state, .commit_id] | @tsv' \
+              2>>"$err") || return 2
+            while IFS=$'\t' read -r login state commit; do
+              if [[ -n "$login" ]]; then last["$login"]="$state $commit"; fi
+            done <<<"$reviews"
+            for login in "${!last[@]}"; do
+              [[ "${last[$login]}" == "APPROVED $head_sha" ]] || continue
+              rc=0
+              is_approver "$login" || rc=$?
+              if [[ $rc == 2 ]]; then return 2; fi
+              if [[ $rc == 0 ]]; then printf 'approved by @%s' "$login"; return 0; fi
+            done
+            return 1
+          }
+          # --- end approval helpers ---
+
+          head_sha=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          arc=0
+          how=$(pr_approval "$PR") || arc=$?
+          case $arc in
+            0)
+              state=success
+              desc="Approved ($how). It can be merged."
+              ;;
+            1)
+              state=pending
+              rc=0
+              is_approver "$AUTHOR" || rc=$?
+              if [[ $rc == 0 ]]; then
+                desc="Opened by approver @$AUTHOR, who can merge it. Anyone else merging needs an approval first."
+              else
+                desc="Needs an approval from $(approver_names). Merging before that gets undone."
+              fi
+              ;;
+            *)
+              echo "::error::Couldn't read the reviews."
+              cat "$err"
+              exit 1
+              ;;
+          esac
+          desc=${desc:0:140}
+
+          if gh api -X POST "repos/$REPO/statuses/$head_sha" -f state="$state" -f context=approval \
+            -f description="$desc" -f target_url="$DOCS" >/dev/null 2>>"$err"; then
+            echo "approval: $state. $desc" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            # Pull requests from forks get a read-only token. Only people with
+            # write access can merge, so they still see main-guard's verdict.
+            echo "::warning::Couldn't set the approval status: $desc"
+            cat "$err"
+          fi
