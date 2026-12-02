@@ -1,8 +1,9 @@
-# Chronos guardrails: main only changes through pull requests.
+# Chronos guardrails: main only changes through approved pull requests.
 #
 # GitHub can't enforce branch protection on private repos on the Free plan,
 # so this workflow enforces it right after the fact. When something lands on
-# main that isn't a merged pull request (a direct push or a force push), it:
+# main that isn't an approved pull request (a direct push, a force push, or a
+# pull request merged without approval), it:
 #   1. saves everything on main since then on a rescue/... branch,
 #   2. moves main back to where it was before that push,
 #   3. opens an issue explaining what happened and how to turn the commits
@@ -10,12 +11,19 @@
 # Moving main back to an earlier commit (undoing something) is allowed, but
 # still reported in an issue.
 #
+# A pull request counts as approved when an approver approved its latest
+# commit, or when an approver merged it. Approvers are the people with admin
+# rights on the repo (org owners always have them), unless the repo lists
+# them in MAIN_GUARD_APPROVERS. The pr-approval workflow shows the same check
+# on each pull request before it's merged.
+#
 # Several pushes in quick succession are handled: each run only moves main if
 # it still points where the run last saw it (an atomic compare-and-swap), and
 # runs are never cancelled or skipped.
 #
 # Settings, under Settings > Secrets and variables > Actions > Variables:
-#   MAIN_GUARD_MODE   revert (default) or report (open the issue, change nothing)
+#   MAIN_GUARD_MODE       revert (default) or report (open the issue, change nothing)
+#   MAIN_GUARD_APPROVERS  who can approve, e.g. "alice, bob" (default: repo admins)
 #
 # Managed by chronos-space/.github (scripts/add-guardrails.sh). Edit it there.
 name: main-guard
@@ -27,7 +35,7 @@ on:
 permissions:
   contents: write # move main back, create the rescue branch
   issues: write # report what happened
-  pull-requests: read # find the pull request behind a push
+  pull-requests: read # find the pull request behind a push, read its reviews
 
 jobs:
   guard:
@@ -44,6 +52,7 @@ jobs:
           FORCED: ${{ github.event.forced }}
           ACTOR: ${{ github.actor }}
           MODE: ${{ vars.MAIN_GUARD_MODE || 'revert' }}
+          APPROVERS: ${{ vars.MAIN_GUARD_APPROVERS }}
           SERVER: ${{ github.server_url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -81,6 +90,77 @@ jobs:
             return 2
           }
 
+          # --- approval helpers (same in main-guard.yml and pr-approval.yml) ---
+          # Approvers: the people in MAIN_GUARD_APPROVERS, or else everyone
+          # with admin rights on this repo (org owners always have them).
+          is_approver() { # login: 0 yes, 1 no, 2 couldn't check
+            local who a out list=()
+            who=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+            [[ -n "$who" ]] || return 1
+            if [[ -n "${APPROVERS// /}" ]]; then
+              IFS=', ' read -ra list <<<"$APPROVERS"
+              for a in "${list[@]}"; do
+                a=$(printf '%s' "${a#@}" | tr '[:upper:]' '[:lower:]')
+                if [[ -n "$a" && "$a" == "$who" ]]; then return 0; fi
+              done
+              return 1
+            fi
+            if out=$(gh api "repos/$REPO/collaborators/$1/permission" --jq .permission 2>&1); then
+              if [[ "$out" == "admin" ]]; then return 0; fi
+              return 1
+            fi
+            if [[ "$out" == *"HTTP 404"* ]]; then return 1; fi # deleted account
+            printf '%s\n' "$out" >>"$err"
+            return 2
+          }
+
+          # Who can approve, for messages.
+          approver_names() {
+            local a names="" list=()
+            if [[ -n "${APPROVERS// /}" ]]; then
+              IFS=', ' read -ra list <<<"$APPROVERS"
+              for a in "${list[@]}"; do
+                if [[ -n "$a" ]]; then names+="${names:+, }@${a#@}"; fi
+              done
+            else
+              names=$(gh api "repos/$REPO/collaborators?permission=admin&per_page=100" \
+                --jq '[.[] | select(.type == "User") | "@" + .login] | join(", ")' 2>/dev/null || true)
+            fi
+            printf '%s' "${names:-a repo admin}"
+          }
+
+          # Is pull request $1 approved? Prints how. 0 yes, 1 no, 2 couldn't check.
+          # Approved means an approver merged it, or an approver's latest
+          # review approves the pull request's latest commit.
+          pr_approval() {
+            local info head_sha merger login state commit rc reviews
+            local -A last=()
+            info=$(gh api "repos/$REPO/pulls/$1" --jq '[.head.sha, (.merged_by.login // "")] | @tsv' 2>>"$err") || return 2
+            IFS=$'\t' read -r head_sha merger <<<"$info"
+            if [[ -n "$merger" ]]; then
+              rc=0
+              is_approver "$merger" || rc=$?
+              if [[ $rc == 2 ]]; then return 2; fi
+              if [[ $rc == 0 ]]; then printf 'merged by approver @%s' "$merger"; return 0; fi
+            fi
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$1/reviews?per_page=100" \
+              --jq '.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED") | [(.user.login // ""), .state, .commit_id] | @tsv' \
+              2>>"$err") || return 2
+            while IFS=$'\t' read -r login state commit; do
+              if [[ -n "$login" ]]; then last["$login"]="$state $commit"; fi
+            done <<<"$reviews"
+            for login in "${!last[@]}"; do
+              [[ "${last[$login]}" == "APPROVED $head_sha" ]] || continue
+              rc=0
+              is_approver "$login" || rc=$?
+              if [[ $rc == 2 ]]; then return 2; fi
+              if [[ $rc == 0 ]]; then printf 'approved by @%s' "$login"; return 0; fi
+            done
+            return 1
+          }
+          # --- end approval helpers ---
+
+          unapproved=
           if [[ "$FORCED" != "true" ]]; then
             # GitHub can take a moment to record a merge, so retry briefly.
             reached=0
@@ -88,8 +168,21 @@ jobs:
               rc=0
               pr=$(find_pr) || rc=$?
               if [[ $rc == 0 ]]; then
-                echo "main moved to ${AFTER:0:7} by merging pull request #$pr. All good."
-                exit 0
+                arc=0
+                how=$(pr_approval "$pr") || arc=$?
+                if [[ $arc == 0 ]]; then
+                  echo "main moved to ${AFTER:0:7} by merging pull request #$pr ($how). All good."
+                  exit 0
+                fi
+                if [[ $arc == 2 ]]; then
+                  echo "::error::Couldn't check the approvals on pull request #$pr, so the guard changed nothing. Re-run this job."
+                  cat "$err"
+                  exit 1
+                fi
+                echo "Pull request #$pr was merged without an approval."
+                unapproved=$pr
+                reached=1
+                break
               fi
               [[ $rc == 1 ]] && reached=1
               sleep 5
@@ -186,24 +279,39 @@ jobs:
           commits=$(gh api "repos/$REPO/compare/$BEFORE...$tip" \
             --jq '.commits[-30:][] | "\(.sha[0:7])  \(.commit.message | split("\n")[0] | gsub("`"; ""))  (\(.author.login // .commit.author.name | gsub("`"; "")))"' \
             2>>"$err" || true)
-          if [[ "$FORCED" == "true" ]]; then
-            what="force-pushed to \`main\`"
+          if [[ -n "$unapproved" ]]; then
+            heading_undone="Pull request #$unapproved was merged without an approval, so it was undone"
+            heading_open="Pull request #$unapproved was merged without an approval and needs attention"
+            title_undone="Pull request #$unapproved was merged without approval and was undone (${AFTER:0:7})"
+            title_open="Pull request #$unapproved was merged without approval by @$ACTOR (${AFTER:0:7})"
+            intro="@$ACTOR merged #$unapproved into \`main\` without an approval. In this organization, a pull request into \`main\` needs an approver ($(approver_names)) to approve its latest commit, or an approver to merge it."
+            label="Merged"
           else
-            what="pushed straight to \`main\`"
+            heading_undone="A direct push to \`main\` was undone"
+            heading_open="A direct push to \`main\` needs attention"
+            title_undone="Direct push to main was undone (${AFTER:0:7})"
+            title_open="Direct push to main by @$ACTOR needs attention (${AFTER:0:7})"
+            if [[ "$FORCED" == "true" ]]; then
+              intro="@$ACTOR force-pushed to \`main\` without a pull request."
+            else
+              intro="@$ACTOR pushed straight to \`main\` without a pull request."
+            fi
+            intro="$intro In this organization, \`main\` only changes through approved pull requests."
+            label="Pushed"
           fi
 
           {
             if [[ "$outcome" == "reverted" ]]; then
-              echo "## A direct push to \`main\` was undone"
+              echo "## $heading_undone"
             else
-              echo "## A direct push to \`main\` needs attention"
+              echo "## $heading_open"
             fi
             echo
-            echo "@$ACTOR $what without a pull request. In this organization, \`main\` only changes through reviewed pull requests."
+            echo "$intro"
             echo
             echo "| | |"
             echo "|---|---|"
-            echo "| Pushed | \`${AFTER:0:7}\` ([see changes]($compare_url)) |"
+            echo "| $label | \`${AFTER:0:7}\` ([see changes]($compare_url)) |"
             echo "| \`main\` before the push | \`${BEFORE:0:7}\` |"
             echo "| Guard run | [view log]($RUN_URL) |"
             echo
@@ -222,14 +330,23 @@ jobs:
                 fi
                 echo
                 echo "### What to do now"
-                echo "1. [Open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) and get it reviewed."
+                if [[ -n "$unapproved" ]]; then
+                  echo "1. [Open a new pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) (a merged pull request can't be reopened)"
+                  echo "   and wait for an approver to approve it before merging."
+                else
+                  echo "1. [Open a pull request from \`$rescue\`]($SERVER/$REPO/compare/main...$rescue?expand=1) and get it approved."
+                fi
                 echo "2. Put your local \`main\` back in sync:"
                 echo '   ```bash'
                 echo '   git fetch origin'
                 echo '   git switch main'
                 echo '   git reset --hard origin/main'
                 echo '   ```'
-                echo "3. Next time, start each change on its own branch: \`git switch -c my-change\`."
+                if [[ -n "$unapproved" ]]; then
+                  echo "3. Next time, merge only once the \`approval\` check on the pull request is green."
+                else
+                  echo "3. Next time, start each change on its own branch: \`git switch -c my-change\`."
+                fi
                 ;;
               report)
                 echo "This repo's guard is set to report only (\`MAIN_GUARD_MODE=report\`), so nothing was changed."
@@ -261,9 +378,13 @@ jobs:
           } >"$body"
 
           if [[ "$outcome" == "reverted" ]]; then
-            open_issue "Direct push to main was undone (${AFTER:0:7})"
+            open_issue "$title_undone"
           else
-            open_issue "Direct push to main by @$ACTOR needs attention (${AFTER:0:7})"
+            open_issue "$title_open"
           fi
-          echo "::error::$ACTOR pushed to main without a pull request ($outcome)."
+          if [[ -n "$unapproved" ]]; then
+            echo "::error::$ACTOR merged pull request #$unapproved without an approval ($outcome)."
+          else
+            echo "::error::$ACTOR pushed to main without a pull request ($outcome)."
+          fi
           exit 1
