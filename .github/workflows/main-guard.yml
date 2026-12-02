@@ -312,7 +312,7 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| $label | \`${AFTER:0:7}\` ([see changes]($compare_url)) |"
-            echo "| \`main\` before the push | \`${BEFORE:0:7}\` |"
+            echo "| \`main\` before | \`${BEFORE:0:7}\` |"
             echo "| Guard run | [view log]($RUN_URL) |"
             echo
             echo "### Commits on \`main\` since \`${BEFORE:0:7}\`"
