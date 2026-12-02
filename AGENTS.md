@@ -71,8 +71,11 @@ While this repo is new, set it up in separate, small pull requests:
 2. Formatting and linting, with one command that checks both.
 3. Tests, and **one command that runs everything CI runs** (for example
    `npm run check` or `make check`).
-4. A CI workflow (`.github/workflows/ci.yml`) that runs that command on every
-   pull request and on pushes to `main`.
+4. A CI workflow (`.github/workflows/ci.yml`) that runs that command on pull
+   requests and on pushes to `main` only, on `ubuntu-latest`, with
+   `concurrency` (`cancel-in-progress: true`), `paths` filters and a
+   `timeout-minutes`. Actions minutes are shared and limited: see "Keep CI
+   cheap" in the org rules.
 5. `.github/dependabot.yml` for the stack's package ecosystems and
    `github-actions`, labelled `type: dependencies`.
 6. `.env.example`, if the project needs configuration.
