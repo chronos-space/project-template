@@ -63,6 +63,10 @@ folder/   what lives here
 - Anything an agent should know that isn't obvious from the code: naming,
   patterns to follow, things not to touch.
 
+- CodeRabbit, an AI reviewer, comments on ready pull requests
+  (`.coderabbit.yaml`). Address its comments: fix what's right, and reply
+  with the reason when you disagree. It never counts as an approval.
+
 ### Setting up a new project (for the agent doing it)
 
 While this repo is new, set it up in separate, small pull requests:
